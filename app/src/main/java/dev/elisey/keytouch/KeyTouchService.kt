@@ -1,0 +1,159 @@
+package dev.elisey.keytouch
+
+import android.accessibilityservice.AccessibilityService
+import android.util.DisplayMetrics
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.widget.Toast
+import kotlin.math.sqrt
+
+/**
+ * One key = one touch. Joystick keys hold a finger, other keys tap or swipe a zone.
+ * F8 switches the mapping on and off. It only works while the game is in the foreground.
+ */
+class KeyTouchService : AccessibilityService() {
+
+    private lateinit var engine: TouchEngine
+    private var mappingOn = true
+    private var currentPackage = ""
+    private val heldKeys = HashSet<Int>()
+    private var grenadeStep = 0
+
+    override fun onServiceConnected() {
+        engine = TouchEngine(this)
+        toast("KeyTouch ready (F8 = on/off)")
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString() ?: return
+            // the notification shade, the keyboard and the system windows do not change the "game" state
+            if (pkg.startsWith("com.android.systemui") || pkg == "android") return
+            currentPackage = pkg
+            if (pkg != Profile.PACKAGE) {
+                heldKeys.clear()
+                engine.stopAll()
+            }
+        }
+    }
+
+    override fun onInterrupt() {
+        if (::engine.isInitialized) engine.stopAll()
+    }
+
+    // ----- helpers -----
+    private fun size(): Pair<Float, Float> {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels.toFloat(), dm.heightPixels.toFloat())
+    }
+
+    private fun px(p: Profile.P): Pair<Float, Float> {
+        val (w, h) = size()
+        return Pair(p.x * w, p.y * h)
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+
+    private fun tapAt(p: Profile.P) {
+        val (x, y) = px(p)
+        engine.tap(x, y)
+    }
+
+    private fun holdAt(id: String, p: Profile.P, down: Boolean) {
+        if (down) {
+            val (x, y) = px(p)
+            engine.hold(id, x, y, x, y)
+        } else {
+            engine.release(id)
+        }
+    }
+
+    // direction: 0 = right, 1 = down, 2 = left, 3 = up
+    private fun swipeZone(zone: Profile.P, direction: Int) {
+        val (w, h) = size()
+        val cx = zone.x * w
+        val cy = zone.y * h
+        val d = Profile.SWIPE_HALF * h
+        when (direction) {
+            0 -> engine.swipe(cx - d, cy, cx + d, cy)
+            1 -> engine.swipe(cx, cy - d, cx, cy + d)
+            2 -> engine.swipe(cx + d, cy, cx - d, cy)
+            else -> engine.swipe(cx, cy + d, cx, cy - d)
+        }
+    }
+
+    private fun updateJoystick() {
+        var dx = 0f
+        var dy = 0f
+        if (KeyEvent.KEYCODE_D in heldKeys) dx += 1f
+        if (KeyEvent.KEYCODE_A in heldKeys) dx -= 1f
+        if (KeyEvent.KEYCODE_S in heldKeys) dy += 1f
+        if (KeyEvent.KEYCODE_W in heldKeys) dy -= 1f
+        if (dx == 0f && dy == 0f) {
+            engine.release("joy")
+            return
+        }
+        val len = sqrt(dx * dx + dy * dy)
+        val (w, h) = size()
+        val cx = Profile.joystick.x * w
+        val cy = Profile.joystick.y * h
+        val r = Profile.JOY_RADIUS * h
+        engine.hold("joy", cx, cy, cx + dx / len * r, cy + dy / len * r)
+    }
+
+    // ----- keys -----
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!::engine.isInitialized) return false
+        val code = event.keyCode
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val first = down && event.repeatCount == 0
+
+        if (code == KeyEvent.KEYCODE_F8) {
+            if (first) {
+                mappingOn = !mappingOn
+                if (!mappingOn) {
+                    heldKeys.clear()
+                    engine.stopAll()
+                }
+                toast(if (mappingOn) "KeyTouch ON" else "KeyTouch OFF")
+            }
+            return true
+        }
+        if (!mappingOn || currentPackage != Profile.PACKAGE) return false
+
+        when (code) {
+            KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D -> {
+                if (down) heldKeys.add(code) else heldKeys.remove(code)
+                updateJoystick()
+            }
+            KeyEvent.KEYCODE_F -> if (down && event.repeatCount == 0 || !down) holdAt("fire", Profile.fire, down)
+            KeyEvent.KEYCODE_T -> if (down && event.repeatCount == 0 || !down) holdAt("aim", Profile.aim, down)
+
+            KeyEvent.KEYCODE_SPACE -> if (first) tapAt(Profile.jump)
+            KeyEvent.KEYCODE_CTRL_LEFT -> if (first) tapAt(Profile.crouch)
+            KeyEvent.KEYCODE_G -> if (first) tapAt(Profile.drop)
+            KeyEvent.KEYCODE_B -> if (first) tapAt(Profile.shop)
+            KeyEvent.KEYCODE_TAB -> if (first) tapAt(Profile.stats)
+            KeyEvent.KEYCODE_V -> if (first) tapAt(Profile.mic)
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (first) tapAt(Profile.chat)
+
+            // weapon zone: 1 = swipe down (primary), 2 = right (secondary), 3 = left (knife), 5 = up (bomb)
+            KeyEvent.KEYCODE_1 -> if (first) swipeZone(Profile.weaponZone, 1)
+            KeyEvent.KEYCODE_2 -> if (first) swipeZone(Profile.weaponZone, 0)
+            KeyEvent.KEYCODE_3 -> if (first) swipeZone(Profile.weaponZone, 2)
+            KeyEvent.KEYCODE_5 -> if (first) swipeZone(Profile.weaponZone, 3)
+
+            // grenades: each press swipes the next direction clockwise, starting with right
+            KeyEvent.KEYCODE_4 -> if (first) {
+                swipeZone(Profile.grenadeZone, grenadeStep)
+                grenadeStep = (grenadeStep + 1) % 4
+            }
+
+            else -> return false
+        }
+        return true
+    }
+}

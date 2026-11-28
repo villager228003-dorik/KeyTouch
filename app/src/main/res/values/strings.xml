@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">KeyTouch</string>
+    <string name="service_description">Turns keys of a physical keyboard into touches on the screen (one key = one touch, no macros).</string>
+</resources>

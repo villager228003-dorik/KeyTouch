@@ -40,6 +40,9 @@ class MainActivity : Activity() {
                 "Tab - stats, V - microphone, Enter - chat\n" +
                 "1 - primary weapon (swipe down), 2 - secondary (swipe right), 3 - knife (swipe left), 5 - bomb (swipe up)\n" +
                 "4 - next grenade (swipes clockwise, starting right)\n" +
+                "Shift - quiet walk (without Shift the character runs)\n" +
+                "Mouse: move = look, left button = fire, right button = aim\n" +
+                "Left Alt - switch the mouse between look (hidden cursor) and free (visible cursor)\n" +
                 "F1 - turn the mapping on / off\n" +
                 "F2 - work in every app (for testing), F3 - show every pressed key\n\n" +
                 "One key = one touch. There are no macros and no aiming help."

@@ -1,17 +1,23 @@
 package dev.elisey.keytouch
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
  * One key = one touch. Joystick keys hold a finger, other keys tap or swipe a zone.
+ * The mouse looks around (a finger in the camera zone) and its buttons hold fire and aim.
+ * Left Alt switches the mouse between "look" (hidden, locked cursor) and "free" (visible cursor).
  * F1 switches the mapping on and off. It only works while the game is in the foreground.
  */
 class KeyTouchService : AccessibilityService() {
@@ -21,21 +27,35 @@ class KeyTouchService : AccessibilityService() {
     }
 
     private lateinit var engine: TouchEngine
+    private val handler = Handler(Looper.getMainLooper())
     private var anyApp = false          // F2: work in every app (for testing)
-    private var debug = true            // F3: show every pressed key in a small message
+    private var debug = false           // F3: show every pressed key in a small message
     private var lastToast: Toast? = null
     private var mappingOn = true
     private var currentPackage = ""
     private val heldKeys = HashSet<Int>()
+    private var shiftHeld = false
     private var grenadeStep = 0
+
+    // mouse
+    private var overlay: MouseOverlay? = null
+    private var lookMode = true
+    private var camDown = false
+    private var camX = 0f
+    private var camY = 0f
+    private var camBlockedUntil = 0L
+    private var leftDown = false
+    private var rightDown = false
+    private val camIdle = Runnable { releaseCamera() }
 
     override fun onServiceConnected() {
         instance = this
         engine = TouchEngine(this)
-        toast("KeyTouch ready. F1 on/off, F2 any app, F3 key messages")
+        toast("KeyTouch ready. F1 on/off, F2 any app, F3 key messages, Left Alt = mouse look / free")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        hideOverlay()
         instance = null
         return super.onUnbind(intent)
     }
@@ -43,23 +63,22 @@ class KeyTouchService : AccessibilityService() {
     /** Sends touches without a keyboard: joystick, swipes of the weapon and grenade zones, taps. */
     fun selfTest() {
         toast("Test starts in 5 s: switch to another app now")
-        val h = Handler(Looper.getMainLooper())
-        h.postDelayed({
+        handler.postDelayed({
             val (w, hh) = size()
             val cx = Profile.joystick.x * w
             val cy = Profile.joystick.y * hh
             engine.hold("test", cx, cy, cx + Profile.JOY_RADIUS * hh, cy)
         }, 5000)
-        h.postDelayed({ engine.release("test") }, 6500)
-        h.postDelayed({ swipeZone(Profile.weaponZone, 1) }, 7200)
-        h.postDelayed({ swipeZone(Profile.weaponZone, 0) }, 8000)
-        h.postDelayed({ swipeZone(Profile.weaponZone, 2) }, 8800)
-        h.postDelayed({ swipeZone(Profile.weaponZone, 3) }, 9600)
-        h.postDelayed({ swipeZone(Profile.grenadeZone, 0) }, 10400)
-        h.postDelayed({ swipeZone(Profile.grenadeZone, 1) }, 11200)
-        h.postDelayed({ tapAt(Profile.jump) }, 12000)
-        h.postDelayed({ tapAt(Profile.crouch) }, 12600)
-        h.postDelayed({ toast("Test finished") }, 13500)
+        handler.postDelayed({ engine.release("test") }, 6500)
+        handler.postDelayed({ swipeZone(Profile.weaponZone, 1) }, 7200)
+        handler.postDelayed({ swipeZone(Profile.weaponZone, 0) }, 8000)
+        handler.postDelayed({ swipeZone(Profile.weaponZone, 2) }, 8800)
+        handler.postDelayed({ swipeZone(Profile.weaponZone, 3) }, 9600)
+        handler.postDelayed({ swipeZone(Profile.grenadeZone, 0) }, 10400)
+        handler.postDelayed({ swipeZone(Profile.grenadeZone, 1) }, 11200)
+        handler.postDelayed({ tapAt(Profile.jump) }, 12000)
+        handler.postDelayed({ tapAt(Profile.crouch) }, 12600)
+        handler.postDelayed({ toast("Test finished") }, 13500)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -67,11 +86,14 @@ class KeyTouchService : AccessibilityService() {
             val pkg = event.packageName?.toString() ?: return
             // the notification shade, the keyboard and the system windows do not change the "game" state
             if (pkg.startsWith("com.android.systemui") || pkg == "android") return
+            if (pkg == packageName) return // our own overlay window
             currentPackage = pkg
             if (pkg != Profile.PACKAGE) {
                 heldKeys.clear()
-                engine.stopAll()
+                shiftHeld = false
+                if (::engine.isInitialized) engine.stopAll()
             }
+            refreshOverlay()
         }
     }
 
@@ -96,6 +118,8 @@ class KeyTouchService : AccessibilityService() {
         lastToast?.cancel()
         lastToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
     }
+
+    private fun mappingActive() = mappingOn && (anyApp || currentPackage == Profile.PACKAGE)
 
     private fun tapAt(p: Profile.P) {
         val (x, y) = px(p)
@@ -140,8 +164,117 @@ class KeyTouchService : AccessibilityService() {
         val (w, h) = size()
         val cx = Profile.joystick.x * w
         val cy = Profile.joystick.y * h
-        val r = Profile.JOY_RADIUS * h
+        // Shift = quiet walk (finger close to the centre), no Shift = run (finger at the edge)
+        val r = (if (shiftHeld) Profile.JOY_WALK else Profile.JOY_RADIUS) * h
         engine.hold("joy", cx, cy, cx + dx / len * r, cy + dy / len * r)
+    }
+
+    // ----- mouse -----
+    private fun overlayParams(look: Boolean): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!look) {
+            // free mode: the window does not take focus or touches, mouse clicks reach the game
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        )
+    }
+
+    private fun refreshOverlay() {
+        if (mappingActive()) showOverlay() else hideOverlay()
+    }
+
+    private fun showOverlay() {
+        if (overlay != null) return
+        val v = MouseOverlay(this) { onMouse(it) }
+        overlay = v
+        lookMode = true
+        (getSystemService(WINDOW_SERVICE) as WindowManager).addView(v, overlayParams(true))
+        v.post { v.capture(true) }
+    }
+
+    private fun hideOverlay() {
+        val v = overlay ?: return
+        v.capture(false)
+        try {
+            (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v)
+        } catch (e: Exception) {
+        }
+        overlay = null
+        releaseMouseFingers()
+    }
+
+    private fun setLook(on: Boolean) {
+        val v = overlay ?: return
+        lookMode = on
+        releaseMouseFingers()
+        (getSystemService(WINDOW_SERVICE) as WindowManager).updateViewLayout(v, overlayParams(on))
+        v.capture(on)
+        toast(if (on) "Mouse: LOOK (cursor hidden)" else "Mouse: FREE (cursor visible)")
+    }
+
+    private fun releaseMouseFingers() {
+        handler.removeCallbacks(camIdle)
+        releaseCamera()
+        if (leftDown) engine.release("fire")
+        if (rightDown) engine.release("aim")
+        leftDown = false
+        rightDown = false
+    }
+
+    private fun releaseCamera() {
+        if (camDown) {
+            engine.release("cam")
+            camDown = false
+            camBlockedUntil = System.currentTimeMillis() + 70 // let the lift happen before a new touch
+        }
+    }
+
+    private fun moveCamera(dx: Float, dy: Float) {
+        if (System.currentTimeMillis() < camBlockedUntil) return
+        val (w, h) = size()
+        val cx = Profile.camZone.x * w
+        val cy = Profile.camZone.y * h
+        if (!camDown) {
+            camDown = true
+            camX = cx
+            camY = cy
+            engine.hold("cam", cx, cy, cx, cy)
+        }
+        camX += dx * Profile.MOUSE_SENS
+        camY += dy * Profile.MOUSE_SENS
+        // near the edge of the zone: lift the finger, the next movement starts again from the centre
+        if (abs(camX - cx) > Profile.CAM_HALF_X * w || abs(camY - cy) > Profile.CAM_HALF_Y * h) {
+            releaseCamera()
+            return
+        }
+        engine.hold("cam", cx, cy, camX, camY)
+        handler.removeCallbacks(camIdle)
+        handler.postDelayed(camIdle, 250)
+    }
+
+    private fun onMouse(e: MotionEvent) {
+        if (!mappingActive() || !lookMode) return
+        val relative = (e.source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
+        val rx = if (relative) e.x else e.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        val ry = if (relative) e.y else e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        if (rx != 0f || ry != 0f) moveCamera(rx, ry)
+
+        val left = (e.buttonState and MotionEvent.BUTTON_PRIMARY) != 0
+        val right = (e.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
+        if (left != leftDown) {
+            leftDown = left
+            holdAt("fire", Profile.fire, left)
+        }
+        if (right != rightDown) {
+            rightDown = right
+            holdAt("aim", Profile.aim, right)
+        }
     }
 
     // ----- keys -----
@@ -158,6 +291,7 @@ class KeyTouchService : AccessibilityService() {
         if (code == KeyEvent.KEYCODE_F2) {
             if (first) {
                 anyApp = !anyApp
+                refreshOverlay()
                 toast(if (anyApp) "Any app: ON" else "Any app: OFF (only Standoff 2)")
             }
             return true
@@ -169,25 +303,35 @@ class KeyTouchService : AccessibilityService() {
             }
             return true
         }
-
         if (code == KeyEvent.KEYCODE_F1) {
             if (first) {
                 mappingOn = !mappingOn
                 if (!mappingOn) {
                     heldKeys.clear()
+                    shiftHeld = false
                     engine.stopAll()
                 }
+                refreshOverlay()
                 toast(if (mappingOn) "KeyTouch ON" else "KeyTouch OFF")
             }
             return true
         }
-        if (!mappingOn || (!anyApp && currentPackage != Profile.PACKAGE)) return false
+        if (!mappingActive()) return false
 
         when (code) {
             KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D -> {
                 if (down) heldKeys.add(code) else heldKeys.remove(code)
                 updateJoystick()
             }
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> {
+                val now = down
+                if (now != shiftHeld) {
+                    shiftHeld = now
+                    updateJoystick()
+                }
+            }
+            KeyEvent.KEYCODE_ALT_LEFT -> if (first) setLook(!lookMode)
+
             KeyEvent.KEYCODE_F -> if (down && event.repeatCount == 0 || !down) holdAt("fire", Profile.fire, down)
             KeyEvent.KEYCODE_T -> if (down && event.repeatCount == 0 || !down) holdAt("aim", Profile.aim, down)
 

@@ -40,7 +40,8 @@ class MainActivity : Activity() {
                 "Tab - stats, V - microphone, Enter - chat\n" +
                 "1 - primary weapon (swipe down), 2 - secondary (swipe right), 3 - knife (swipe left), 5 - bomb (swipe up)\n" +
                 "4 - next grenade (swipes clockwise, starting right)\n" +
-                "F8 - turn the mapping on / off\n\n" +
+                "F1 - turn the mapping on / off\n" +
+                "F2 - work in every app (for testing), F3 - show every pressed key\n\n" +
                 "One key = one touch. There are no macros and no aiming help."
         }
         root.addView(info)
@@ -54,6 +55,17 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply {
             text = "Accessibility settings"
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        })
+        root.addView(Button(this).apply {
+            text = "Test touches (starts in 5 s)"
+            setOnClickListener {
+                val svc = KeyTouchService.instance
+                if (svc == null) {
+                    android.widget.Toast.makeText(this@MainActivity, "Service is off", android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    svc.selfTest()
+                }
+            }
         })
         root.addView(Button(this).apply {
             text = "Battery settings"

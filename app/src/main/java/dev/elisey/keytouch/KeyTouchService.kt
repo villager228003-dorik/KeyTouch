@@ -1,6 +1,8 @@
 package dev.elisey.keytouch
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Handler
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -10,19 +12,54 @@ import kotlin.math.sqrt
 
 /**
  * One key = one touch. Joystick keys hold a finger, other keys tap or swipe a zone.
- * F8 switches the mapping on and off. It only works while the game is in the foreground.
+ * F1 switches the mapping on and off. It only works while the game is in the foreground.
  */
 class KeyTouchService : AccessibilityService() {
 
+    companion object {
+        var instance: KeyTouchService? = null
+    }
+
     private lateinit var engine: TouchEngine
+    private var anyApp = false          // F2: work in every app (for testing)
+    private var debug = true            // F3: show every pressed key in a small message
+    private var lastToast: Toast? = null
     private var mappingOn = true
     private var currentPackage = ""
     private val heldKeys = HashSet<Int>()
     private var grenadeStep = 0
 
     override fun onServiceConnected() {
+        instance = this
         engine = TouchEngine(this)
-        toast("KeyTouch ready (F8 = on/off)")
+        toast("KeyTouch ready. F1 on/off, F2 any app, F3 key messages")
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    /** Sends touches without a keyboard: joystick, swipes of the weapon and grenade zones, taps. */
+    fun selfTest() {
+        toast("Test starts in 5 s: switch to another app now")
+        val h = Handler(Looper.getMainLooper())
+        h.postDelayed({
+            val (w, hh) = size()
+            val cx = Profile.joystick.x * w
+            val cy = Profile.joystick.y * hh
+            engine.hold("test", cx, cy, cx + Profile.JOY_RADIUS * hh, cy)
+        }, 5000)
+        h.postDelayed({ engine.release("test") }, 6500)
+        h.postDelayed({ swipeZone(Profile.weaponZone, 1) }, 7200)
+        h.postDelayed({ swipeZone(Profile.weaponZone, 0) }, 8000)
+        h.postDelayed({ swipeZone(Profile.weaponZone, 2) }, 8800)
+        h.postDelayed({ swipeZone(Profile.weaponZone, 3) }, 9600)
+        h.postDelayed({ swipeZone(Profile.grenadeZone, 0) }, 10400)
+        h.postDelayed({ swipeZone(Profile.grenadeZone, 1) }, 11200)
+        h.postDelayed({ tapAt(Profile.jump) }, 12000)
+        h.postDelayed({ tapAt(Profile.crouch) }, 12600)
+        h.postDelayed({ toast("Test finished") }, 13500)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -55,7 +92,10 @@ class KeyTouchService : AccessibilityService() {
         return Pair(p.x * w, p.y * h)
     }
 
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun toast(text: String) {
+        lastToast?.cancel()
+        lastToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
+    }
 
     private fun tapAt(p: Profile.P) {
         val (x, y) = px(p)
@@ -111,7 +151,26 @@ class KeyTouchService : AccessibilityService() {
         val down = event.action == KeyEvent.ACTION_DOWN
         val first = down && event.repeatCount == 0
 
-        if (code == KeyEvent.KEYCODE_F8) {
+        if (debug && first) {
+            toast("key=${KeyEvent.keyCodeToString(code)}  app=$currentPackage  map=${if (mappingOn) "ON" else "OFF"}  any=${if (anyApp) "ON" else "OFF"}")
+        }
+
+        if (code == KeyEvent.KEYCODE_F2) {
+            if (first) {
+                anyApp = !anyApp
+                toast(if (anyApp) "Any app: ON" else "Any app: OFF (only Standoff 2)")
+            }
+            return true
+        }
+        if (code == KeyEvent.KEYCODE_F3) {
+            if (first) {
+                debug = !debug
+                toast(if (debug) "Key messages: ON" else "Key messages: OFF")
+            }
+            return true
+        }
+
+        if (code == KeyEvent.KEYCODE_F1) {
             if (first) {
                 mappingOn = !mappingOn
                 if (!mappingOn) {
@@ -122,7 +181,7 @@ class KeyTouchService : AccessibilityService() {
             }
             return true
         }
-        if (!mappingOn || currentPackage != Profile.PACKAGE) return false
+        if (!mappingOn || (!anyApp && currentPackage != Profile.PACKAGE)) return false
 
         when (code) {
             KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D -> {
